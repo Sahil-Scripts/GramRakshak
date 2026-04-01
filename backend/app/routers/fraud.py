@@ -6,7 +6,24 @@ import numpy as np
 from datetime import datetime
 import json
 import hashlib
+import joblib
+import os
 from app.db.redis_cache import redis_client
+
+# Define base path to ML artifacts
+ML_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "ml_pipeline")
+MODEL_PATH = os.path.join(ML_DIR, "isolation_forest_v1.joblib")
+SCALER_PATH = os.path.join(ML_DIR, "scaler_v1.joblib")
+
+# Load model and scaler at startup
+try:
+    ML_MODEL = joblib.load(MODEL_PATH)
+    ML_SCALER = joblib.load(SCALER_PATH)
+    HAS_MODEL = True
+    print("GramRakshak ML Model & Scaler loaded successfully.")
+except Exception as e:
+    HAS_MODEL = False
+    print(f"Warning: ML Model not found at {MODEL_PATH}. Falling back to heuristics. Error: {e}")
 
 router = APIRouter()
 
@@ -51,45 +68,40 @@ def get_current_user(authorization: str = Header(None)):
 
 def isolation_forest_score(features: list) -> float:
     """
-    Simplified Isolation Forest scoring.
-    In production, loads the actual trained sklearn/TFLite model.
-    Features: [amount_norm, hour/24, day/7, is_new_payee, dist_norm, tx_count_norm]
-    Returns anomaly score 0.0 (normal) to 1.0 (extreme anomaly)
+    Real ML-based anomaly scoring.
+    Predicts using the loaded Isolation Forest binary.
+    Features: [amount, hour, is_new_payee, distance, daily_tx_count]
     """
-    amount_norm, hour_frac, day_frac, is_new_payee, dist_norm, tx_count_norm = features
+    if not HAS_MODEL:
+        # Emergency Heuristic Fallback (the original simple code)
+        amount_norm, hour_frac, _, is_new_payee, dist_norm, tx_count_norm = features
+        score = 0.1
+        if amount_norm > 0.8: score += 0.8
+        elif amount_norm > 0.4: score += 0.4
+        if hour_frac > 0.9 or hour_frac < 0.2: score += 0.2
+        if is_new_payee: score += 0.4
+        return min(score, 1.0)
 
-    # Heuristic rules mimicking Isolation Forest decision boundaries
-    score = 0.0
+    try:
+        # 1. Transform raw behavioral features through scaler
+        # We need raw values now, not normalized ones (since scaler handles it)
+        # Note: mapping is [amount, hour, is_new_payee, dist_norm*100, tx_count_norm*5]
+        raw_features = np.array([features]).reshape(1, -1)
+        scaled_features = ML_SCALER.transform(raw_features)
 
-    # High amount → MASSIVE penalty (rural txs are usually small)
-    if amount_norm > 0.8:      # > ₹40,000
-        score += 0.8
-    elif amount_norm > 0.4:    # > ₹20,000
-        score += 0.4
-    elif amount_norm > 0.1:    # > ₹5,000
-        score += 0.1
+        # 2. Score with Isolation Forest
+        # decision_function returns float: lower = more anomalous
+        raw_score = ML_MODEL.decision_function(scaled_features)[0]
 
-    # Late night transactions (hour 22-5)
-    if hour_frac > 0.91 or hour_frac < 0.21:
-        score += 0.2
-
-    # New payee flag
-    if is_new_payee:
-        score += 0.25
-
-    # Far from home
-    if dist_norm > 0.7:
-        score += 0.2
-
-    # Many transactions today
-    if tx_count_norm > 0.7:
-        score += 0.15
-
-    # Weekend slight increase
-    if day_frac > 0.71:
-        score += 0.05
-
-    return min(score, 1.0)
+        # 3. Normalize score (Inverting to 0-1 range where 1.0 is extreme fraud)
+        # Isolation forest scores center around 0. Outliers are negative.
+        # Simple mapping: 0.1 (normal) to -0.4 (anomaly) -> 0.0 to 1.0
+        norm_score = np.clip((0.15 - raw_score) / 0.5, 0, 1.0)
+        
+        return float(norm_score)
+    except Exception as e:
+        print(f"ML Scoring error: {e}")
+        return 0.5 # Safe medium if error
 
 
 def score_to_risk_level(score: float) -> str:
@@ -131,15 +143,15 @@ async def score_transaction(tx: TransactionRequest, user=Depends(get_current_use
     """Score a transaction using on-device Isolation Forest logic"""
     now = datetime.utcnow()
 
-    # Normalize features
-    amount_norm    = min(tx.amount / 50000, 1.0)
-    hour_frac      = now.hour / 24.0
-    day_frac       = now.weekday() / 7.0
-    is_new_payee   = 1.0 if tx.is_new_payee else 0.0
-    dist_norm      = 0.1  # Default — in production compute from GPS vs home location
-    tx_count_norm  = 0.2  # Default — in production pull from Redis user history
+    # Prepare raw features for the trained Isolation Forest
+    # Order: [amount, hour, is_new_payee, distance, daily_tx_count]
+    raw_amount = float(tx.amount)
+    raw_hour   = now.hour
+    raw_new_p  = 1 if tx.is_new_payee else 0
+    raw_dist   = 5.0 # default 5km
+    raw_count  = 2   # default 2 txs/day
 
-    features = [amount_norm, hour_frac, day_frac, is_new_payee, dist_norm, tx_count_norm]
+    features = [raw_amount, raw_hour, raw_new_p, raw_dist, raw_count]
     anomaly_score = isolation_forest_score(features)
     risk_level    = score_to_risk_level(anomaly_score)
     recommendation = get_recommendation(risk_level, anomaly_score)
