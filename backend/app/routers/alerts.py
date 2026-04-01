@@ -94,7 +94,7 @@ async def broadcast_alert(req: BroadcastRequest):
 
     # In production, actually send via MSG91
     sms_count = len(req.village_ids) if req.village_ids else 1000
-    # await send_sms(req.message, req.village_ids)
+    await send_sms(req.message, req.village_ids)
 
     return {
         "alert_id":    alert["id"],
